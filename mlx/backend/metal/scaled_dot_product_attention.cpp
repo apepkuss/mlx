@@ -252,6 +252,8 @@ void sdpa_full_self_attention_nax(
     int window_size_,
     const std::optional<array>& mask,
     const std::optional<array>& sinks,
+    int band_mode,
+    bool query_sinks,
     array* lse) {
   using namespace mlx::steel;
 
@@ -308,6 +310,8 @@ void sdpa_full_self_attention_nax(
   const bool has_sinks = sinks.has_value();
   const bool save_lse = (lse != nullptr);
   const int window_size = window_size_;
+  const bool has_band = band_mode != 0;
+  const bool band_window = band_mode == 2;
 
   metal::MTLFCList func_consts = {
       {&align_Q, MTL::DataType::DataTypeBool, 200},
@@ -316,7 +320,10 @@ void sdpa_full_self_attention_nax(
       {&do_causal, MTL::DataType::DataTypeBool, 301},
       {&has_sinks, MTL::DataType::DataTypeBool, 302},
       {&save_lse, MTL::DataType::DataTypeBool, 303},
-      {&window_size, MTL::DataType::DataTypeInt, 304}};
+      {&window_size, MTL::DataType::DataTypeInt, 304},
+      {&has_band, MTL::DataType::DataTypeBool, 305},
+      {&band_window, MTL::DataType::DataTypeBool, 306},
+      {&query_sinks, MTL::DataType::DataTypeBool, 307}};
 
   std::string base_name;
   base_name.reserve(128);
@@ -362,6 +369,12 @@ void sdpa_full_self_attention_nax(
   } else {
     hash_name += 'n';
   }
+  concatenate(
+      hash_name,
+      "_band_",
+      band_mode,
+      "_query_sinks_",
+      (query_sinks ? 't' : 'n'));
 
   auto& compute_encoder = metal::get_command_encoder(s);
 
@@ -423,8 +436,9 @@ void sdpa_full_self_attention_nax(
   if (has_mask) {
     auto& m = *mask;
 
-    AttnMaskParams mask_params{/* int64_t M_strides[3] = */ {
-        m.strides(0), m.strides(1), m.strides(2)}};
+    AttnMaskParams mask_params{
+        /* int64_t M_strides[3] = */ {m.strides(0), m.strides(1), m.strides(2)},
+        /* int band = */ has_band ? int(m.shape(3)) : 0};
 
     compute_encoder.set_bytes(mask_params, 5);
     compute_encoder.set_input_array(m, 6);
@@ -455,6 +469,8 @@ void sdpa_full_self_attention_metal(
     int window_size_,
     const std::optional<array>& mask,
     const std::optional<array>& sinks,
+    int band_mode,
+    bool query_sinks,
     array* lse /* = nullptr */) {
   int D = q.shape(3);
 
@@ -475,6 +491,8 @@ void sdpa_full_self_attention_metal(
         /* int window_size_ = */ window_size_,
         /* const std::optional<array>& mask = */ mask,
         /* const std::optional<array>& sinks = */ sinks,
+        /* int band_mode = */ band_mode,
+        /* bool query_sinks = */ query_sinks,
         /* array* lse = */ lse);
   }
 
@@ -537,6 +555,8 @@ void sdpa_full_self_attention_metal(
         /* int window_size_ = */ window_size_,
         /* const std::optional<array>& mask = */ mask,
         /* const std::optional<array>& sinks = */ sinks,
+        /* int band_mode = */ 0,
+        /* bool query_sinks = */ false,
         /* array* lse = */ nullptr);
 
     // Slice the padded lanes back out into o's caller-chosen strides.
@@ -578,6 +598,8 @@ void sdpa_full_self_attention_metal(
   const bool has_sinks = sinks.has_value();
   const bool save_lse = (lse != nullptr);
   const int window_size = window_size_;
+  const bool has_band = band_mode != 0;
+  const bool band_window = band_mode == 2;
 
   metal::MTLFCList func_consts = {
       {&align_Q, MTL::DataType::DataTypeBool, 200},
@@ -586,7 +608,10 @@ void sdpa_full_self_attention_metal(
       {&do_causal, MTL::DataType::DataTypeBool, 301},
       {&has_sinks, MTL::DataType::DataTypeBool, 302},
       {&save_lse, MTL::DataType::DataTypeBool, 303},
-      {&window_size, MTL::DataType::DataTypeInt, 304}};
+      {&window_size, MTL::DataType::DataTypeInt, 304},
+      {&has_band, MTL::DataType::DataTypeBool, 305},
+      {&band_window, MTL::DataType::DataTypeBool, 306},
+      {&query_sinks, MTL::DataType::DataTypeBool, 307}};
 
   std::string base_name;
   base_name.reserve(128);
@@ -632,6 +657,12 @@ void sdpa_full_self_attention_metal(
   } else {
     hash_name += 'n';
   }
+  concatenate(
+      hash_name,
+      "_band_",
+      band_mode,
+      "_query_sinks_",
+      (query_sinks ? 't' : 'n'));
 
   auto kernel = get_steel_attention_kernel(
       d,
@@ -690,8 +721,9 @@ void sdpa_full_self_attention_metal(
   if (has_mask) {
     auto& m = *mask;
 
-    AttnMaskParams mask_params{/* int64_t M_strides[3] = */ {
-        m.strides(0), m.strides(1), m.strides(2)}};
+    AttnMaskParams mask_params{
+        /* int64_t M_strides[3] = */ {m.strides(0), m.strides(1), m.strides(2)},
+        /* int band = */ has_band ? int(m.shape(3)) : 0};
 
     compute_encoder.set_bytes(mask_params, 5);
     compute_encoder.set_input_array(m, 6);
@@ -1958,7 +1990,12 @@ void ScaledDotProductAttention::eval_gpu(
 
   std::optional<array> sinks = std::nullopt;
   if (has_sinks_) {
-    sinks = copy_unless(is_matrix_contiguous, inputs.back());
+    // Per-query sinks are indexed as one [B, H, qL] block.
+    auto is_row_contiguous = [](const array& arr) {
+      return arr.flags().row_contiguous;
+    };
+    sinks = query_sinks_ ? copy_unless(is_row_contiguous, inputs.back())
+                         : copy_unless(is_matrix_contiguous, inputs.back());
   }
   bool has_arr_mask = inputs.size() > (3 + has_sinks_);
 
@@ -2111,7 +2148,20 @@ void ScaledDotProductAttention::eval_gpu(
       sdpa_full_self_attention_blocked(s, d, q, k, v, scale_, o);
     } else {
       sdpa_full_self_attention_metal(
-          s, d, q, k, v, scale_, o, do_causal_, window_size_, mask, sinks, lse);
+          s,
+          d,
+          q,
+          k,
+          v,
+          scale_,
+          o,
+          do_causal_,
+          window_size_,
+          mask,
+          sinks,
+          band_mode_,
+          query_sinks_,
+          lse);
     }
   }
 
