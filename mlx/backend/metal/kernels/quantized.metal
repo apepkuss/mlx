@@ -116,11 +116,12 @@
 
 #define instantiate_qvm_splitk(name, type, group_size, bits, split_k) \
   instantiate_kernel( \
-      #name "_" #type "_gs_" #group_size "_b_" #bits "_spk_" #split_k, \
+      #name "_" #type "_gs_" #group_size "_b_" #bits "_hgs_0_spk_" #split_k, \
       name,           \
       type,           \
       group_size,     \
       bits,           \
+      false,          \
       split_k)
 
 #define instantiate_qvm_splitk_all(type, group_size, bits)              \
@@ -173,11 +174,12 @@
 
 #define instantiate_qmv_wide(name, type, group_size, bits, vecs_per_tg, k_lanes, batched) \
   instantiate_kernel( \
-      #name "_" #type "_gs_" #group_size "_b_" #bits "_nv_" #vecs_per_tg "_kl_" #k_lanes "_batch_" #batched, \
+      #name "_" #type "_gs_" #group_size "_b_" #bits "_hgs_0_nv_" #vecs_per_tg "_kl_" #k_lanes "_batch_" #batched, \
       name,           \
       type,           \
       group_size,     \
       bits,           \
+      false,          \
       vecs_per_tg,    \
       k_lanes,        \
       batched)
@@ -194,6 +196,27 @@
   instantiate_qmv_wide_batched(affine_qmv_wide, type, group_size, bits, 6, 8) \
   instantiate_qmv_wide_batched(affine_qmv_wide, type, group_size, bits, 7, 8) \
   instantiate_qmv_wide_batched(affine_qmv_wide, type, group_size, bits, 8, 8)
+
+///////////////////////////////////////////////////////////////////////////////
+// affine_qmv_mma
+///////////////////////////////////////////////////////////////////////////////
+
+#define instantiate_qmv_mma(name, type, group_size, bits, wk, bn, tm) \
+  instantiate_kernel( \
+      #name "_" #type "_gs_" #group_size "_b_" #bits "_hgs_0_wk_" #wk "_bn_" #bn "_tm_" #tm, \
+      name,           \
+      type,           \
+      group_size,     \
+      bits,           \
+      false,          \
+      wk,             \
+      bn,             \
+      tm)
+
+#define instantiate_qmv_mma_all(type, group_size, bits)               \
+  instantiate_qmv_mma(affine_qmv_mma, type, group_size, bits, 4, 16, 1) \
+  instantiate_qmv_mma(affine_qmv_mma, type, group_size, bits, 4, 16, 2) \
+  instantiate_qmv_mma(affine_qmv_mma, type, group_size, bits, 4, 32, 1)
 
 ///////////////////////////////////////////////////////////////////////////////
 // Instantiation
@@ -216,7 +239,13 @@
   instantiate_quantized_all(type, group_size, 4)         \
   instantiate_quantized_all(type, group_size, 5)         \
   instantiate_quantized_all(type, group_size, 6)         \
-  instantiate_quantized_all(type, group_size, 8)
+  instantiate_quantized_all(type, group_size, 8)         \
+  instantiate_qmv_mma_all(type, group_size, 2)           \
+  instantiate_qmv_mma_all(type, group_size, 3)           \
+  instantiate_qmv_mma_all(type, group_size, 4)           \
+  instantiate_qmv_mma_all(type, group_size, 5)           \
+  instantiate_qmv_mma_all(type, group_size, 6)           \
+  instantiate_qmv_mma_all(type, group_size, 8)
 
 #define instantiate_quantized_all_groups(type) \
   instantiate_quantized_all_bits(type, 32)     \

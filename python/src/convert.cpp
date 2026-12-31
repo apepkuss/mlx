@@ -17,12 +17,8 @@
 #include "mlx/backend/metal/metal.h"
 #include "mlx/dtype_utils.h"
 #include "mlx/ops.h"
+#include "mlx/ops_impl.h"
 #include "mlx/utils.h"
-
-// Defined in ops.cpp.
-namespace mlx::core {
-array astype(array a, Dtype dtype, bool force_copy, StreamOrDevice s = {});
-}
 
 enum PyScalarT {
   pybool = 0,
@@ -172,6 +168,7 @@ mx::array cpu_nd_array_to_mlx(
           auto dst = out.data<DstT>();
           std::copy(src, src + storage_size, dst);
         });
+    mx::allocator::move_to_device_memory(out.buffer());
   }
   out.set_status(mx::array::Status::available);
   return out;

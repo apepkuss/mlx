@@ -4,7 +4,9 @@
 #include "mlx/compile_impl.h"
 #include "mlx/fast_primitives.h"
 #include "mlx/graph_utils.h"
+#include "mlx/ops.h"
 #include "mlx/primitives.h"
+#include "mlx/transforms.h"
 #include "mlx/transforms_impl.h"
 #include "mlx/utils.h"
 #include "mlx/version.h"
@@ -392,6 +394,7 @@ struct PrimitiveFactory {
       SERIALIZE_PRIMITIVE(Greater),
       SERIALIZE_PRIMITIVE(GreaterEqual),
       SERIALIZE_PRIMITIVE(Hadamard),
+      SERIALIZE_PRIMITIVE(Hypot),
       SERIALIZE_PRIMITIVE(Imag),
       SERIALIZE_PRIMITIVE(Less),
       SERIALIZE_PRIMITIVE(LessEqual),
@@ -435,6 +438,7 @@ struct PrimitiveFactory {
       SERIALIZE_PRIMITIVE(Select),
       SERIALIZE_PRIMITIVE(Sigmoid),
       SERIALIZE_PRIMITIVE(Sign),
+      SERIALIZE_PRIMITIVE(SignBit),
       SERIALIZE_PRIMITIVE(Sin),
       SERIALIZE_PRIMITIVE(Sinh),
       SERIALIZE_PRIMITIVE(Slice),
@@ -497,15 +501,8 @@ struct PrimitiveFactory {
     if (auto it = stream_map.find(stream.index); it != stream_map.end()) {
       return it->second;
     }
-    // Try to find an existing stream on the same device
-    for (auto& s : get_streams()) {
-      if (s.device == stream.device) {
-        stream_map.emplace(stream.index, s);
-        return s;
-      }
-    }
-    // No stream on that device, make a new one
-    Stream s = new_stream(stream.device);
+    // Streams belong to their thread, use the one of the current thread
+    Stream s = default_stream(stream.device);
     stream_map.emplace(stream.index, s);
     return s;
   }
@@ -750,7 +747,7 @@ void FunctionExporter::export_with_callback(
 
   // Callback on the constants
   {
-    std::unordered_set<std::uintptr_t> input_set;
+    SmallUnorderedSet<std::uintptr_t> input_set;
     for (auto& in : inputs) {
       input_set.insert(in.id());
     }
@@ -863,7 +860,7 @@ void FunctionExporter::export_function(const Args& args, const Kwargs& kwargs) {
   serialize(os, trace_inputs);
   serialize(os, arrays_to_ids(trace_outputs));
 
-  std::unordered_set<std::uintptr_t> input_set(
+  SmallUnorderedSet<std::uintptr_t> input_set(
       trace_input_ids.begin(), trace_input_ids.end());
 
   // Tape
@@ -900,7 +897,13 @@ void FunctionExporter::export_function(const Args& args, const Kwargs& kwargs) {
         if (constants.insert({arr.id(), arr}).second) {
           serialize(os, arr.shape());
           serialize(os, arr.dtype());
-          os.write(arr.data<char>(), arr.nbytes());
+          if (arr.flags().row_contiguous) {
+            os.write(arr.data<char>(), arr.nbytes());
+          } else {
+            auto c = contiguous(arr);
+            eval(c);
+            os.write(c.data<char>(), c.nbytes());
+          }
         }
       } else {
         serialize(os, false);
@@ -1097,6 +1100,13 @@ ImportedFunction::ImportedFunction(const std::string& file)
     std::unordered_map<uint64_t, array> array_map;
     auto trace_input_ids = deserialize<std::vector<uint64_t>>(is);
     auto trace_inputs = deserialize<std::vector<array>>(is);
+    if (trace_input_ids.size() != trace_inputs.size()) {
+      std::ostringstream msg;
+      msg << "[import_function] File is corrupted: expected "
+          << trace_inputs.size() << " trace input ids but got "
+          << trace_input_ids.size();
+      throw std::runtime_error(msg.str());
+    }
     for (int i = 0; i < trace_inputs.size(); ++i) {
       array_map.emplace(trace_input_ids[i], trace_inputs[i]);
     }

@@ -839,6 +839,13 @@ array scaled_dot_product_attention(
     throw std::invalid_argument(msg.str());
   }
 
+  if (keys.shape(-2) != values.shape(-2)) {
+    std::ostringstream msg;
+    msg << "[scaled_dot_product_attention] keys and values must have matching sequence lengths, got "
+        << keys.shape(-2) << " and " << values.shape(-2) << ".";
+    throw std::invalid_argument(msg.str());
+  }
+
   // n_heads % n_kv_heads == 0; n_heads >= 1, n_kv_heads >= 1.
   if (n_q_heads % n_kv_heads != 0) {
     std::ostringstream msg;
@@ -882,6 +889,7 @@ array scaled_dot_product_attention(
       v = expand_dims(v, 2, s);
     }
     auto scores = matmul(q, swapaxes(k, -1, -2, s), s);
+    std::optional<array> has_visible_key;
     if (band_mode != 0) {
       // Expand the band to one value per (query, key).
       const auto& band = inputs[3];
@@ -961,6 +969,9 @@ array scaled_dot_product_attention(
         }
       }
       if (mask.dtype() == bool_) {
+        if (!has_sinks) {
+          has_visible_key = any(mask, -1, true, s);
+        }
         scores = where(
             mask, scores, array(finfo(scores.dtype()).min, scores.dtype()), s);
       } else {
@@ -980,6 +991,11 @@ array scaled_dot_product_attention(
       scores = concatenate({broadcast_to(sinks, bsx_shape, s), scores}, -1, s);
     }
     scores = softmax(scores, std::vector<int>{-1}, true, s);
+    scores = where(isnan(scores, s), array(0, scores.dtype()), scores, s);
+    if (has_visible_key) {
+      // Make sure scores are zero when all keys are masked out.
+      scores = where(*has_visible_key, scores, array(0, scores.dtype()), s);
+    }
     if (has_sinks) {
       // Slice off scores
       auto start = Shape(scores.ndim(), 0);
@@ -1062,14 +1078,18 @@ array scaled_dot_product_attention(
           force_fused && !full_only,
           stream)) {
     if (has_bool_mask && !ScaledDotProductAttention::supports_bool_mask()) {
-      // Convert bool mask to additive mask.
+      // Convert bool mask to additive mask before the broadcast, so it is not
+      // copied for each head. The fused kernel needs a contiguous last axis.
       float inf = std::numeric_limits<float>::infinity();
-      array& mask = inputs[3];
-      mask = where(
-          mask,
-          full_like(mask, 0, final_type, stream),
-          full_like(mask, -inf, final_type, stream),
+      auto shape = mask_arr->ndim() > 0 ? mask_arr->shape() : Shape{1};
+      shape.back() = keys.shape(-2);
+      auto mask = where(
+          broadcast_to(*mask_arr, shape, stream),
+          array(0.0f, final_type),
+          array(-inf, final_type),
           stream);
+      mask = contiguous(mask, false, stream);
+      inputs[3] = broadcast_to(mask, inputs[3].shape(), stream);
     }
     Shape out_shape{q.shape(0), q.shape(1), q.shape(2), v.shape(-1)};
     auto primitive = std::make_shared<ScaledDotProductAttention>(
@@ -1110,14 +1130,18 @@ std::vector<array> ScaledDotProductAttention::vjp(
     return Custom::vjp(primals, cotangents, argnums, outputs);
   }
 
-  if (outputs.size() != 2) {
+  // The fused backward computes only the gradients of q, k and v.
+  bool other_grads = std::any_of(
+      argnums.begin(), argnums.end(), [](int arg) { return arg >= 3; });
+  if (outputs.size() != 2 || other_grads) {
     return Custom::vjp(primals, cotangents, argnums, outputs);
   }
 
+  // The inputs are the primals, the output, the logsumexp and the cotangent.
   auto fallback = [sdpa = fallback_, s](const std::vector<array>& inputs) {
-    std::vector<array> primals(inputs.begin(), std::prev(inputs.end()));
+    std::vector<array> primals(inputs.begin(), inputs.end() - 3);
     auto [_, vjps] = mlx::core::vjp(sdpa, primals, {inputs.back()});
-    return vjps;
+    return std::vector<array>(vjps.begin(), vjps.begin() + 3);
   };
 
   std::vector<Shape> shapes;
@@ -1127,7 +1151,7 @@ std::vector<array> ScaledDotProductAttention::vjp(
     dtypes.push_back(primals[i].dtype());
   }
   auto primitive = std::make_shared<ScaledDotProductAttentionVJP>(
-      s, fallback, scale_, do_causal_, has_sinks_);
+      s, fallback, scale_, do_causal_, has_sinks_, window_size_);
   std::vector<array> inputs = primals;
   inputs.push_back(outputs[0]);
   inputs.push_back(outputs[1]);
@@ -1136,11 +1160,6 @@ std::vector<array> ScaledDotProductAttention::vjp(
 
   std::vector<array> returned_vjps;
   for (int arg : argnums) {
-    if (arg >= 3) {
-      throw std::invalid_argument(
-          "[scale_dot_product_attention] Does not support VJP with respect "
-          " to mask or attention sinks.");
-    }
     returned_vjps.push_back(std::move(vjps[arg]));
   }
   return returned_vjps;
@@ -1161,7 +1180,7 @@ bool ScaledDotProductAttentionVJP::is_equivalent(const Primitive& other) const {
   const ScaledDotProductAttentionVJP& a_other =
       static_cast<const ScaledDotProductAttentionVJP&>(other);
   return scale_ == a_other.scale_ && do_causal_ == a_other.do_causal_ &&
-      has_sinks_ == a_other.has_sinks_;
+      has_sinks_ == a_other.has_sinks_ && window_size_ == a_other.window_size_;
 }
 
 std::vector<array> gated_delta_update(
@@ -1172,6 +1191,8 @@ std::vector<array> gated_delta_update(
     const array& beta_,
     const std::optional<array>& initial_state, /* = std::nullopt */
     const std::optional<array>& mask_, /* = std::nullopt */
+    std::optional<int> state_at, /* = std::nullopt */
+    bool intermediate_states, /* = false */
     StreamOrDevice s_ /* = {} */) {
   // determine output dtype
   auto s = to_stream(s_);
@@ -1197,13 +1218,32 @@ std::vector<array> gated_delta_update(
   int Hv = v.shape(2);
   int Dv = v.shape(3);
 
+  if (state_at && intermediate_states) {
+    throw std::invalid_argument(
+        "[gated_delta_update] Pass at most one of state_at and intermediate_states.");
+  }
+  if (state_at && (*state_at <= 0 || *state_at >= T)) {
+    std::ostringstream msg;
+    msg << "[gated_delta_update] state_at must be in (0, T) but got "
+        << *state_at << " with T = " << T << ".";
+    throw std::invalid_argument(msg.str());
+  }
+  // 0: final state only; c: states after c and T steps; T: every step.
+  int state_step = intermediate_states ? T : state_at.value_or(0);
+
   auto h0 = initial_state.has_value() ? astype(*initial_state, float32, s)
                                       : zeros({B, Hv, Dv, Dk}, float32, s);
+
+  if (intermediate_states && T == 0) {
+    return {
+        zeros({B, 0, Hv, Dv}, out_dtype, s),
+        zeros({0, B, Hv, Dv, Dk}, float32, s)};
+  }
 
   bool has_mask = mask_.has_value();
   auto mask = has_mask ? astype(*mask_, bool_, s) : array(false);
 
-  auto fallback = [B, T, Hk, Dk, Hv, Dv, has_mask, s](
+  auto fallback = [B, T, Hk, Dk, Hv, Dv, has_mask, state_step, s](
                       std::vector<array> inputs) {
     auto out_dtype = inputs[0].dtype();
     auto q = inputs[0];
@@ -1223,6 +1263,7 @@ std::vector<array> gated_delta_update(
     const array zero = array(0.0f, float32);
 
     std::vector<array> outputs;
+    std::vector<array> states;
     for (int t = 0; t < T; t++) {
       auto get_t = [&](const array& a, int t) {
         Shape start(a.ndim(), 0), stop = a.shape();
@@ -1273,25 +1314,40 @@ std::vector<array> gated_delta_update(
         o_t = where(out_mask, o_t, zero, s);
       }
       outputs.push_back(astype(o_t, out_dtype, s));
+      if (state_step == T || t == state_step - 1) {
+        states.push_back(state);
+      }
     }
     auto out = stack(outputs, 1, s);
-    return std::vector<array>{out, state};
+    if (state_step == 0) {
+      return std::vector<array>{out, state};
+    }
+    if (state_step < T) {
+      states.push_back(state);
+    }
+    return std::vector<array>{out, stack(states, 0, s)};
   };
 
-  if (!GatedDeltaUpdate::use_fallback(Hk, Dk, Hv, Dv, has_mask, s)) {
-    auto result = array::make_arrays(
-        /* output shapes */ {{B, T, Hv, Dv}, {B, Hv, Dv, Dk}},
-        /* dtypes */ {out_dtype, float32},
-        /* primitive */
-        std::make_shared<GatedDeltaUpdate>(s, fallback),
-        /* inputs */ {q, k, v, g, beta, h0});
-
-    return result;
+  if (GatedDeltaUpdate::use_fallback(Hk, Dk, Hv, Dv, has_mask, s) ||
+      config::get("MLX_GATED_DELTA_FALLBACK", 0)) {
+    return fallback({q, k, v, g, beta, h0, mask});
   }
 
-  auto result = fallback({q, k, v, g, beta, h0, mask});
-  return result;
+  Shape state_shape = {B, Hv, Dv, Dk};
+  if (state_step > 0) {
+    state_shape.insert(state_shape.begin(), state_step == T ? T : 2);
+  }
+  std::vector<array> inputs = {q, k, v, g, beta, h0};
+  if (has_mask) {
+    inputs.push_back(mask);
+  }
+  return array::make_arrays(
+      {{B, T, Hv, Dv}, std::move(state_shape)},
+      {out_dtype, float32},
+      std::make_shared<GatedDeltaUpdate>(s, fallback, state_step),
+      std::move(inputs));
 }
+
 std::vector<array> GatedDeltaUpdate::vjp(
     const std::vector<array>& primals,
     const std::vector<array>& cotangents,
@@ -1302,7 +1358,10 @@ std::vector<array> GatedDeltaUpdate::vjp(
   const int Hv = primals[2].shape(2);
   const int Dv = primals[2].shape(3);
 
-  if (GatedDeltaUpdateVJP::use_fallback(Hk, Dk, Hv, Dv, stream())) {
+  // The fused vjp takes the cotangent of the final state only.
+  if (state_step_ > 0 || primals.size() != 6 ||
+      GatedDeltaUpdateVJP::use_fallback(Hk, Dk, Hv, Dv, stream()) ||
+      config::get("MLX_GATED_DELTA_VJP_FALLBACK", 0)) {
     return Custom::vjp(primals, cotangents, argnums, outputs);
   }
 

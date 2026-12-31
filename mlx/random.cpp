@@ -1,6 +1,8 @@
 // Copyright © 2023-2024 Apple Inc.
 
 #include <algorithm>
+#include <atomic>
+#include <chrono>
 #include <cmath>
 #include <sstream>
 
@@ -13,6 +15,15 @@
 namespace mlx::core::random {
 
 KeySequence::KeySequence(uint64_t seed) : key_(key(seed)) {}
+
+uint64_t KeySequence::default_seed() {
+  static const uint64_t time_seed =
+      std::chrono::duration_cast<std::chrono::milliseconds>(
+          std::chrono::system_clock::now().time_since_epoch())
+          .count();
+  static std::atomic<uint64_t> count{0};
+  return time_seed + count++;
+}
 
 void KeySequence::seed(uint64_t seed) {
   key_ = key((seed));
@@ -127,6 +138,7 @@ array uniform(
   auto get_upper = [&dtype]() {
     switch (dtype) {
       case float32:
+      case float64:
         return array(std::nextafter(1.0f, 0.0f), float32);
       case float16:
         return array(below_one<float16_t>(), float32);

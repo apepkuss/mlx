@@ -89,6 +89,9 @@ class RMSNormVJP : public Custom {
 
   DEFINE_NAME(RMSNormVJP)
   bool is_equivalent(const Primitive& other) const override;
+  std::vector<Shape> output_shapes(const std::vector<array>& inputs) override {
+    return {inputs[0].shape(), inputs[1].shape()};
+  }
   auto state() const {
     return std::make_pair(nullptr, eps_);
   }
@@ -209,6 +212,9 @@ class LayerNormVJP : public Custom {
 
   DEFINE_NAME(LayerNormVJP)
   bool is_equivalent(const Primitive& other) const override;
+  std::vector<Shape> output_shapes(const std::vector<array>& inputs) override {
+    return {inputs[0].shape(), inputs[1].shape(), inputs[2].shape()};
+  }
   auto state() const {
     return std::make_pair(nullptr, eps_);
   }
@@ -354,11 +360,13 @@ class ScaledDotProductAttentionVJP : public Custom {
       std::function<std::vector<array>(std::vector<array>)> fallback,
       float scale,
       bool do_causal,
-      bool has_sinks)
+      bool has_sinks,
+      int window_size)
       : Custom(stream, std::move(fallback)),
         scale_(scale),
         do_causal_(do_causal),
-        has_sinks_(has_sinks) {}
+        has_sinks_(has_sinks),
+        window_size_(window_size) {}
 
   static bool use_fallback(const array& q, Stream s);
 
@@ -373,13 +381,15 @@ class ScaledDotProductAttentionVJP : public Custom {
   DEFINE_NAME(ScaledDotProductAttentionVJP);
   bool is_equivalent(const Primitive& other) const override;
   auto state() const {
-    return std::make_tuple(nullptr, scale_, do_causal_, has_sinks_);
+    return std::make_tuple(
+        nullptr, scale_, do_causal_, has_sinks_, window_size_);
   }
 
  private:
   float scale_;
   bool do_causal_;
   bool has_sinks_;
+  int window_size_;
 };
 
 class ConvertFP8 : public Primitive {
@@ -415,16 +425,12 @@ class GatedDeltaUpdate : public Custom {
  public:
   GatedDeltaUpdate(
       Stream stream,
-      std::function<std::vector<array>(std::vector<array>)> fallback)
-      : Custom(stream, std::move(fallback)) {}
+      std::function<std::vector<array>(std::vector<array>)> fallback,
+      int state_step = 0)
+      : Custom(stream, std::move(fallback)), state_step_(state_step) {}
 
-  static bool use_fallback(
-      const int Hk,
-      const int Dk,
-      const int Hv,
-      const int Dv,
-      const bool has_mask,
-      Stream s);
+  static bool
+  use_fallback(int Hk, int Dk, int Hv, int Dv, bool has_mask, Stream s);
 
   void eval_cpu(const std::vector<array>& inputs, std::vector<array>& outputs)
       override {
@@ -448,6 +454,9 @@ class GatedDeltaUpdate : public Custom {
 
  private:
   bool is_training_;
+  // 0: final state only. 0 < step < T: states after `step` and T time steps.
+  // T: states after every time step.
+  int state_step_;
 };
 
 class GatedDeltaUpdateVJP : public Custom {
@@ -457,12 +466,7 @@ class GatedDeltaUpdateVJP : public Custom {
       std::function<std::vector<array>(std::vector<array>)> fallback)
       : Custom(stream, std::move(fallback)) {}
 
-  static bool use_fallback(
-      const int Hk,
-      const int Dk,
-      const int Hv,
-      const int Dv,
-      Stream s);
+  static bool use_fallback(int Hk, int Dk, int Hv, int Dv, Stream s);
 
   void eval_cpu(const std::vector<array>& inputs, std::vector<array>& outputs)
       override {
@@ -535,7 +539,8 @@ class CustomKernel : public Primitive {
       std::vector<ScalarArg> scalar_arguments,
       bool is_precompiled,
       int shared_memory,
-      CompileOptions::Data compile_options = {})
+      CompileOptions::Data compile_options = {},
+      std::vector<std::string> struct_arguments = {})
       : Primitive(stream),
         name_(std::move(name)),
         source_(std::move(source)),
@@ -548,7 +553,8 @@ class CustomKernel : public Primitive {
         scalar_arguments_(std::move(scalar_arguments)),
         is_precompiled_(is_precompiled),
         shared_memory_(shared_memory),
-        compile_options_(compile_options) {}
+        compile_options_(compile_options),
+        struct_arguments_(std::move(struct_arguments)) {}
 
   void eval_cpu(const std::vector<array>& inputs, std::vector<array>& outputs)
       override {
@@ -572,7 +578,8 @@ class CustomKernel : public Primitive {
         scalar_arguments_,
         is_precompiled_,
         shared_memory_,
-        compile_options_);
+        compile_options_,
+        struct_arguments_);
   }
 
  private:
@@ -588,6 +595,7 @@ class CustomKernel : public Primitive {
   bool is_precompiled_;
   int shared_memory_;
   CompileOptions::Data compile_options_;
+  std::vector<std::string> struct_arguments_;
 };
 
 } // namespace mlx::core::fast

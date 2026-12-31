@@ -137,6 +137,21 @@ TEST_CASE("test reshape") {
   eval(y);
   CHECK(!y.flags().row_contiguous);
   CHECK(y.flags().col_contiguous);
+
+  // Dense data with no contiguity flags becomes contiguous after reshape
+  x = arange(32, float32);
+  eval(x);
+  auto dense = array({1, 1, 20}, float32, nullptr, {});
+  dense.copy_shared_buffer(x, {32, 32, 1}, {false, false, false}, 32);
+  dense.set_status(array::Status::available);
+  y = reshape(dense, {4, 5});
+  eval(y);
+  CHECK(y.flags().contiguous);
+  CHECK(y.flags().row_contiguous);
+  CHECK_EQ(y.data_size(), 20);
+  CHECK(
+      array_equal(transpose(y), transpose(reshape(arange(20, float32), {4, 5})))
+          .item<bool>());
 }
 
 TEST_CASE("test flatten") {
@@ -770,6 +785,17 @@ TEST_CASE("test swap and move axes") {
   CHECK_EQ(moveaxis(a, 0, 1).shape(), Shape{3, 2, 4});
   CHECK_EQ(moveaxis(a, 0, -1).shape(), Shape{3, 4, 2});
   CHECK_EQ(moveaxis(a, -2, 2).shape(), Shape{2, 4, 3});
+
+  // Sequence overloads for moveaxis
+  CHECK_EQ(
+      moveaxis(a, std::vector<int>{}, std::vector<int>{}).shape(),
+      Shape{2, 3, 4});
+  CHECK_EQ(moveaxis(a, {0, 1}, {2, 1}).shape(), Shape{4, 3, 2});
+  CHECK_EQ(moveaxis(a, {0, -1}, {-1, 0}).shape(), Shape{4, 3, 2});
+  CHECK_THROWS_AS(moveaxis(a, {0, 1}, {0}), std::invalid_argument);
+  CHECK_THROWS_AS(moveaxis(a, {0, 0}, {1, 2}), std::invalid_argument);
+  CHECK_THROWS_AS(moveaxis(a, {0, 1}, {2, -1}), std::invalid_argument);
+  CHECK_THROWS_AS(moveaxis(a, {0, 3}, {1, 2}), std::out_of_range);
 }
 
 TEST_CASE("test transpose") {
@@ -1102,6 +1128,31 @@ TEST_CASE("test is close") {
   }
 }
 
+TEST_CASE("test isin") {
+  {
+    array a({1, 2, 3, 4});
+    array test({2, 4});
+    CHECK(array_equal(isin(a, test), array({false, true, false, true}))
+              .item<bool>());
+    CHECK(array_equal(isin(a, test, true), array({true, false, true, false}))
+              .item<bool>());
+  }
+  {
+    // Keeps the shape of the first argument; test_elements is flattened.
+    array a({1, 2, 3, 4}, {2, 2});
+    array test({3, 1}, {2, 1});
+    CHECK(array_equal(isin(a, test), array({true, false, true, false}, {2, 2}))
+              .item<bool>());
+  }
+  {
+    // An empty test set matches nothing.
+    array a({1, 2, 3});
+    array test({});
+    CHECK(
+        array_equal(isin(a, test), array({false, false, false})).item<bool>());
+  }
+}
+
 TEST_CASE("test reduction ops") {
   // Check shapes and throws correctly
   {
@@ -1194,6 +1245,12 @@ TEST_CASE("test reduction ops") {
     x = array({1.0f, 1.0f, 1.0f, 2.0f, 2.0f, 2.0f}, {2, 3});
     CHECK(array_equal(sum(x, 0), full({3}, 3.0f)).item<bool>());
     CHECK(array_equal(sum(x, 1), array({3.0f, 6.0f}, {2})).item<bool>());
+  }
+
+  {
+    auto x = array({1.5f, 2.5f, 3.5f, 4.5f}, {2, 2});
+    CHECK_EQ(sum(x, {0, 1}, false, int32).item<int>(), 10);
+    CHECK_EQ(prod(x, {0, 1}, false, uint8).dtype(), uint8);
   }
 
   // Test unsigned sum
@@ -1451,6 +1508,32 @@ TEST_CASE("test irregular binary ops") {
     CHECK(array_equal(add(x, y), full({32, 32}, 8.0f)).item<bool>());
     CHECK(array_equal(subtract(y, x), zeros({32, 32})).item<bool>());
   }
+}
+
+TEST_CASE("test exp of inf, nan and large values on cpu") {
+  auto inf = std::numeric_limits<float>::infinity();
+  auto nan = std::numeric_limits<float>::quiet_NaN();
+  for (auto dt : {float32, float16, bfloat16}) {
+    auto x = array({-inf, -60000.0f, 0.0f, 1.0f, 60000.0f, inf, nan}, {7});
+    auto y = astype(exp(astype(x, dt), Device::cpu), float32);
+    eval(y);
+    auto* p = y.data<float>();
+    CHECK_EQ(p[0], 0.0f);
+    CHECK_EQ(p[1], 0.0f);
+    CHECK_EQ(p[2], 1.0f);
+    CHECK_LT(std::abs(p[3] / std::exp(1.0f) - 1.0f), 1e-2f);
+    CHECK_EQ(p[4], inf);
+    CHECK_EQ(p[5], inf);
+    CHECK(std::isnan(p[6]));
+  }
+  auto x = array({-1e30f, -88.0f, 88.0f, 1e30f}, {4});
+  auto y = exp(x, Device::cpu);
+  eval(y);
+  auto* p = y.data<float>();
+  CHECK_EQ(p[0], 0.0f);
+  CHECK_LE(p[1], 1e-37f);
+  CHECK_LT(std::abs(p[2] / std::exp(88.0f) - 1.0f), 1e-4f);
+  CHECK_EQ(p[3], inf);
 }
 
 TEST_CASE("test arithmetic unary ops") {
@@ -2354,6 +2437,20 @@ TEST_CASE("test gather") {
   CHECK_EQ(out.item<int>(), 2);
 }
 
+TEST_CASE("test gather partial rows") {
+  auto x = reshape(arange(12), {3, 4});
+  auto out = gather(x, array({0, -2}), 0, {2, 2});
+  CHECK_EQ(out.shape(), Shape{2, 2, 2});
+  CHECK(array_equal(out, array({0, 1, 4, 5, 4, 5, 8, 9}, {2, 2, 2}))
+            .item<bool>());
+
+  x = reshape(arange(24), {3, 2, 4});
+  out = gather(x, array({1}), 0, {2, 1, 4});
+  CHECK_EQ(out.shape(), Shape{1, 2, 1, 4});
+  CHECK(array_equal(out, array({8, 9, 10, 11, 16, 17, 18, 19}, {1, 2, 1, 4}))
+            .item<bool>());
+}
+
 TEST_CASE("test take") {
   // Empty takes
   auto empty = astype(array({}), int32);
@@ -2511,6 +2608,7 @@ TEST_CASE("test take along axis") {
   // Empty arrays
   a = reshape(array({}), {1, 0});
   CHECK_THROWS(take_along_axis(a, array({1}), 0));
+  CHECK_THROWS(take_along_axis(a, array({0}, {1, 1}), 1));
 
   out = take_along_axis(a, reshape(array({1}), {1, 1}), 0);
   eval(out); // Make sure it runs
@@ -2577,6 +2675,8 @@ TEST_CASE("test put along axis") {
   // Empty arrays
   a = reshape(array({}), {1, 0});
   CHECK_THROWS(put_along_axis(a, array({1}), array({0}), 0));
+  CHECK_THROWS(put_along_axis(a, array({0}, {1, 1}), array({0}), 1));
+  CHECK_THROWS(scatter_add_axis(a, array({0}, {1, 1}), array({0}), 1));
 
   auto inds = reshape(astype(array({}), int32), {1, 0});
   out = take_along_axis(a, inds, 0);
@@ -4463,6 +4563,36 @@ TEST_CASE("test conv2d") {
   }
 }
 
+TEST_CASE("test conv empty batch weight gradients") {
+  SUBCASE("conv1d") {
+    for (int groups : {1, 2}) {
+      auto in = zeros({0, 5, 2});
+      auto wt = ones({4, 3, 2 / groups});
+      auto conv_w = [&](const std::vector<array>& primals) {
+        return std::vector<array>{conv1d(in, primals[0], 1, 0, 1, groups)};
+      };
+      auto cotan = ones_like(conv_w({wt})[0]);
+      auto grad = vjp(conv_w, {wt}, {cotan}).second[0];
+      CHECK_EQ(grad.shape(), wt.shape());
+      CHECK_EQ(grad.dtype(), wt.dtype());
+      CHECK(array_equal(grad, zeros_like(wt)).item<bool>());
+    }
+  }
+
+  SUBCASE("conv2d") {
+    auto in = zeros({0, 5, 5, 2}, float16);
+    auto wt = ones({4, 3, 3, 2}, float16);
+    auto conv_w = [&](const std::vector<array>& primals) {
+      return std::vector<array>{conv2d(in, primals[0])};
+    };
+    auto cotan = ones_like(conv_w({wt})[0]);
+    auto grad = vjp(conv_w, {wt}, {cotan}).second[0];
+    CHECK_EQ(grad.shape(), wt.shape());
+    CHECK_EQ(grad.dtype(), wt.dtype());
+    CHECK(array_equal(grad, zeros_like(wt)).item<bool>());
+  }
+}
+
 TEST_CASE("test trace") {
   auto in = eye(3);
   auto out = trace(in).item<float>();
@@ -4490,6 +4620,19 @@ TEST_CASE("test view") {
   in = array({1, 2, 3, 4}, int64);
   auto out = view(in, int32);
   CHECK(array_equal(out, array({1, 0, 2, 0, 3, 0, 4, 0})).item<bool>());
+
+  // Dense data with no contiguity flags becomes contiguous after a view
+  auto x = arange(8, int64);
+  eval(x);
+  in = array({2, 4}, int64, nullptr, {});
+  in.copy_shared_buffer(x, {4, 1}, {false, false, false}, 8);
+  in.set_status(array::Status::available);
+  out = view(in, int32);
+  eval(out);
+  CHECK(out.flags().contiguous);
+  CHECK(out.flags().row_contiguous);
+  CHECK(array_equal(transpose(out), transpose(view(reshape(x, {2, 4}), int32)))
+            .item<bool>());
 }
 
 TEST_CASE("test roll") {
@@ -5033,4 +5176,30 @@ TEST_CASE("test ops and their gradients keep the caller's stream") {
     check_stream(outs[0], default_stream(default_device()));
     check_stream(outs[1], s);
   }
+}
+
+TEST_CASE("test searchsorted with sorter") {
+  auto a = array({4.0f, 1.0f, 2.0f, 2.0f});
+  auto sorter = argsort(a);
+  auto v = array({0.0f, 1.0f, 2.0f, 3.0f, 5.0f});
+
+  auto left = searchsorted(a, v, "left", sorter);
+  CHECK(array_equal(left, array({0u, 0u, 1u, 3u, 4u}, uint32)).item<bool>());
+
+  auto right = searchsorted(a, v, "right", sorter);
+  CHECK(array_equal(right, array({0u, 1u, 3u, 3u, 4u}, uint32)).item<bool>());
+
+  auto s = new_stream(Device::cpu);
+  auto on_stream = searchsorted(a, v, "left", sorter, s);
+  CHECK(on_stream.primitive().stream() == s);
+
+  // Invalid sorter checks
+  CHECK_THROWS_AS(
+      searchsorted(a, v, "left", zeros({2, 2}, int32)), std::invalid_argument);
+  CHECK_THROWS_AS(
+      searchsorted(a, v, "left", array({0.0f, 1.0f, 2.0f, 3.0f})),
+      std::invalid_argument);
+  CHECK_THROWS_AS(
+      searchsorted(a, v, "left", array({0, 1, 2}, int32)),
+      std::invalid_argument);
 }

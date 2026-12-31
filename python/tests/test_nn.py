@@ -4,6 +4,7 @@ import math
 import os
 import tempfile
 import unittest
+from unittest.mock import patch
 
 import mlx.core as mx
 import mlx.nn as nn
@@ -842,6 +843,13 @@ class TestLayers(mlx_tests.MLXTestCase):
         self.assertTrue(mx.allclose(y.mean(axis=(0, 1, 2)), mx.zeros((6,)), atol=1e-5))
         self.assertTrue(mx.allclose(y.var(axis=(0, 1, 2)), mx.ones((6,)), atol=1e-2))
 
+    def test_batch_norm_eval_skips_batch_stats(self):
+        bn = nn.BatchNorm(2, track_running_stats=True)
+        bn.eval()
+        with patch.object(bn, "_calc_stats", wraps=bn._calc_stats) as calc_stats:
+            mx.eval(bn(mx.ones((3, 2))))
+            calc_stats.assert_not_called()
+
     @unittest.skipIf(not has_torch, "requires Torch")
     def test_batch_norm_matches_torch(self):
         rng = np.random.default_rng(0)
@@ -1104,6 +1112,15 @@ class TestLayers(mlx_tests.MLXTestCase):
         self.assertLess(mx.abs(y - y_hat1).max(), 0.0005)
         self.assertLess(mx.abs(y - y_hat2).max(), 0.025)
 
+        # The float16 gradient stays finite where x**3 overflows
+        x = mx.array([-60000.0, -150.0, -9.0, 0.5, 9.0, 150.0], dtype=mx.float16)
+        dx = mx.grad(lambda x: nn.gelu_approx(x).astype(mx.float32).sum())(x)
+        expected = mx.grad(lambda x: nn.gelu_approx(x).sum())(x.astype(mx.float32))
+        self.assertTrue(mx.allclose(dx, expected, atol=1e-3))
+        cotan = mx.full(x.shape, 4000.0, dtype=mx.float16)
+        _, (dx,) = mx.vjp(nn.gelu_approx, [x], [cotan])
+        self.assertTrue(mx.allclose(dx, cotan * expected, rtol=1e-2))
+
     def test_sin_pe(self):
         m = nn.SinusoidalPositionalEncoding(16, min_freq=0.01)
         x = mx.arange(10)
@@ -1188,6 +1205,67 @@ class TestLayers(mlx_tests.MLXTestCase):
         self.assertTrue(mx.all(mx.abs(y - expected_y) < epsilon))
         self.assertEqual(y.shape, (3,))
         self.assertEqual(y.dtype, mx.float32)
+
+        # Gradients stay finite where exp(x) overflows for positive x
+        for dtype, vals in [
+            (mx.float16, [-60000.0, -15.0, -1.0, 0.0, 1.0, 15.0, 60000.0]),
+            (mx.bfloat16, [-1000.0, -100.0, -1.0, 0.0, 1.0, 100.0, 1000.0]),
+            (mx.float32, [-1000.0, -100.0, -1.0, 0.0, 1.0, 100.0, 1000.0]),
+        ]:
+            x = mx.array(vals, dtype=dtype)
+            for alpha in (1.0, 2.5):
+                expected_dx = mx.where(
+                    x > 0,
+                    mx.ones_like(x),
+                    alpha * mx.exp(mx.minimum(x, 0.0)),
+                )
+                dx = mx.grad(lambda z: nn.elu(z, alpha=alpha).astype(mx.float32).sum())(
+                    x
+                )
+                self.assertEqual(dx.dtype, dtype)
+                self.assertTrue(mx.allclose(dx, expected_dx, atol=1e-2, rtol=1e-2))
+
+                _, (jvp_out,) = mx.jvp(
+                    lambda z: nn.elu(z, alpha=alpha), [x], [mx.ones_like(x)]
+                )
+                self.assertEqual(jvp_out.dtype, dtype)
+                self.assertTrue(mx.allclose(jvp_out, expected_dx, atol=1e-2, rtol=1e-2))
+
+            # Second derivative also stays finite on positive overflow
+            d2x = mx.grad(
+                lambda z: (
+                    mx.grad(lambda w: nn.elu(w).astype(mx.float32).sum())(z)
+                    .astype(mx.float32)
+                    .sum()
+                )
+            )(x)
+            expected_d2x = mx.where(x > 0, mx.zeros_like(x), mx.exp(mx.minimum(x, 0.0)))
+            self.assertTrue(mx.allclose(d2x, expected_d2x, atol=1e-2, rtol=1e-2))
+
+            # selu delegates to elu and also stays finite
+            selu_dx = mx.grad(lambda z: nn.selu(z).astype(mx.float32).sum())(x)
+            expected_selu_dx = (
+                mx.where(
+                    x > 0,
+                    mx.ones_like(x),
+                    1.67326 * mx.exp(mx.minimum(x, 0.0)),
+                )
+                * 1.0507
+            )
+            self.assertEqual(selu_dx.dtype, dtype)
+            self.assertTrue(
+                mx.allclose(selu_dx, expected_selu_dx, atol=1e-2, rtol=1e-2)
+            )
+
+        x16 = mx.array(
+            [-60000.0, -15.0, -1.0, 0.0, 1.0, 15.0, 60000.0], dtype=mx.float16
+        )
+        cotan = mx.full(x16.shape, 4000.0, dtype=mx.float16)
+        _, (dx,) = mx.vjp(nn.elu, [x16], [cotan])
+        expected_dx16 = mx.where(
+            x16 > 0, mx.ones_like(x16), mx.exp(mx.minimum(x16, 0.0))
+        )
+        self.assertTrue(mx.allclose(dx, cotan * expected_dx16, rtol=1e-2))
 
     def test_relu6(self):
         x = mx.array([1.0, -1.0, 0.0, 7.0, -7.0])
@@ -1657,6 +1735,21 @@ class TestLayers(mlx_tests.MLXTestCase):
         out = up(x_1d)
         self.assertEqual(out.shape, (1, 1, 1))
         self.assertTrue(np.allclose(out, x_1d[:, :1, :]))
+
+    def test_max_pool_padding_without_inf(self):
+        # Integers and booleans have no -inf, but the padding must never win
+        pool = nn.MaxPool1d(kernel_size=2, stride=2, padding=1)
+        x = mx.array([-5, -3, -4, -6]).reshape(1, 4, 1)
+        expected = mx.array([-5, -3, -6]).reshape(1, 3, 1)
+        for dtype in [mx.int8, mx.int16, mx.int32, mx.int64]:
+            with self.subTest(dtype=dtype):
+                out = pool(x.astype(dtype))
+                self.assertEqual(out.dtype, dtype)
+                self.assertTrue(mx.array_equal(out, expected))
+
+        x = mx.array([False, True, False, False]).reshape(1, 4, 1)
+        expected = mx.array([False, True, False]).reshape(1, 3, 1)
+        self.assertTrue(mx.array_equal(pool(x), expected))
 
     def test_pooling(self):
         # Test 1d pooling

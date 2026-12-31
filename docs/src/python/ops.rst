@@ -98,12 +98,14 @@ Operations
    hadamard_transform
    hamming
    hanning
+   hypot
    identity
    imag
    inner
    isdtype
    isfinite
    isclose
+   isin
    isinf
    isnan
    isneginf
@@ -127,6 +129,7 @@ Operations
    logical_xor
    logsumexp
    matmul
+   matrix_transpose
    max
    maximum
    mean
@@ -172,6 +175,7 @@ Operations
    searchsorted
    sigmoid
    sign
+   signbit
    sin
    sinh
    slice

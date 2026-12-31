@@ -94,6 +94,28 @@ class MLXDistributedCommonTestCase(mlx_tests.MLXTestCase):
                 z = x.min(0)
                 self.assertTrue(mx.all(y == z))
 
+    def test_all_reduce_nan(self):
+        # all_max / all_min must propagate NaN to match mx.max / mx.min.
+        # float32 is omitted: the MPI backend reduces it with the built-in
+        # MPI_MAX/MPI_MIN, which do not propagate NaN. float16 and bfloat16 go
+        # through the MLX reduction ops in every backend and cover the fix.
+        g = mx.distributed.init()
+        dtypes = [mx.float16, mx.bfloat16]
+        for dt in dtypes:
+            # Every rank builds the same full input so the reference reduction
+            # is identical everywhere. Rank 0's row holds a NaN in one slot.
+            x = mx.ones((g.size(), 4))
+            x[0, 1] = mx.array(float("nan"))
+            x = x.astype(dt)
+
+            y = mx.distributed.all_max(x[g.rank()], group=g)
+            z = x.max(0)
+            self.assertTrue(mx.array_equal(y, z, equal_nan=True))
+
+            y = mx.distributed.all_min(x[g.rank()], group=g)
+            z = x.min(0)
+            self.assertTrue(mx.array_equal(y, z, equal_nan=True))
+
     def test_donation(self):
         x = mx.random.normal((1024,))
         mx.eval(x)
@@ -422,6 +444,29 @@ class MLXDistributedCommonTestCase(mlx_tests.MLXTestCase):
                 mx.allclose(
                     clipped[k], grads_slice[k] * scale, atol=self.atol, rtol=self.rtol
                 )
+            )
+
+    def test_clip_grad_norm_sharded_float16(self):
+        world = mx.distributed.init()
+        N = world.size()
+
+        # 300^2 overflows float16
+        grads_slice = {"a": mx.full((4,), 300.0, dtype=mx.float16)}
+        expected_norm = math.sqrt(N * 4) * 300.0
+
+        for max_norm in (1.0, 1e-5):
+            clipped, grad_norm = clip_grad_norm_sharded(
+                grads_slice, max_norm=max_norm, group=world
+            )
+            mx.eval(clipped, grad_norm)
+            self.assertEqual(grad_norm.dtype, mx.float32)
+            self.assertTrue(
+                mx.allclose(grad_norm, mx.array(expected_norm), rtol=self.rtol)
+            )
+            self.assertEqual(clipped["a"].dtype, mx.float16)
+            expected = 300.0 * max_norm / expected_norm
+            self.assertTrue(
+                mx.allclose(clipped["a"], mx.array(expected), rtol=1e-3, atol=1e-7)
             )
 
     def test_jaccl_all_gather_factory_validation(self):

@@ -257,6 +257,14 @@ inline void build_kernel(
 void Compiled::eval_gpu(
     const std::vector<array>& inputs,
     std::vector<array>& outputs) {
+  // All outputs have the same shape
+  if (outputs[0].size() == 0) {
+    for (auto& out : outputs) {
+      out.set_data(allocator::malloc(0));
+    }
+    return;
+  }
+
   // Get the kernel if someone else built it already
   auto& s = stream();
   auto& d = metal::device(s.device);
@@ -415,7 +423,10 @@ void Compiled::eval_gpu(
     compute_encoder.set_vector_bytes(in_strides, cnt++);
   }
 
-  compiled_allocate_outputs(inputs, outputs, is_constant_, contiguous);
+  compiled_allocate_outputs(
+      inputs, outputs, is_constant_, contiguous, [&](size_t size) {
+        return compute_encoder.malloc(size);
+      });
 
   // Put the outputs in
   for (auto& x : outputs) {

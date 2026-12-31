@@ -1,6 +1,7 @@
 # Copyright © 2023 Apple Inc.
 
 import math
+import os
 import unittest
 from itertools import combinations, permutations
 
@@ -111,15 +112,36 @@ class TestReduce(mlx_tests.MLXTestCase):
 
                         for axes in (None, 0, 1, 2, (0, 1), (0, 2), (1, 2), (0, 1, 2)):
                             with self.subTest(axes=axes):
-                                if op in ("sum", "prod"):
-                                    r_np = np_op(
-                                        x, axis=axes, dtype=(getattr(np, dtype))
-                                    )
-                                else:
-                                    r_np = np_op(x, axis=axes)
+                                r_np = np_op(x, axis=axes)
                                 r_mlx = mlx_op(y, axis=axes)
-                                mx.eval(r_mlx)
                                 self.assertTrue(np.allclose(r_np, r_mlx, atol=1e-4))
+
+                                if op in ("sum", "prod"):
+                                    r_np = np_op(x, axis=axes, dtype=x.dtype)
+                                    r_mlx = mlx_op(y, axis=axes, dtype=y.dtype)
+                                    self.assertEqual(r_mlx.dtype, y.dtype)
+                                    self.assertTrue(np.allclose(r_np, r_mlx, atol=1e-4))
+
+        x = mx.array([[1.5, 2.5], [3.5, 4.5]])
+        for op, expected in ((mx.sum, 12.0), (mx.prod, 59.0625)):
+            with self.subTest(op=op):
+                result = op(x, 1, True, dtype=mx.int32)
+                self.assertEqualArray(result, op(x.astype(mx.int32), 1, True))
+                self.assertEqualArray(op(x), mx.array(expected))
+
+                for dtype in (mx.bool_, mx.int8, mx.int16, mx.uint8, mx.uint16):
+                    scalar = mx.array(1, dtype=dtype)
+                    promoted = mx.uint32 if dtype in (mx.uint8, mx.uint16) else mx.int32
+                    self.assertEqual(op(scalar).dtype, promoted)
+                    self.assertEqual(op(scalar, dtype=dtype).dtype, dtype)
+                    values = mx.array([0, 1], dtype=dtype)
+                    self.assertEqualArray(op(values, axis=()), values.astype(promoted))
+                    self.assertEqualArray(op(x, axis=(), dtype=dtype), x.astype(dtype))
+
+        self.assertEqualArray(mx.sum(mx.array([-1, 1]), dtype=mx.bool_), mx.array(True))
+        self.assertEqualArray(
+            mx.prod(mx.array([0, 1]), dtype=mx.bool_), mx.array(False)
+        )
 
     def test_arg_reduce(self):
         dtypes = [
@@ -152,6 +174,19 @@ class TestReduce(mlx_tests.MLXTestCase):
                     a = getattr(mx, op)(x)
                     b = getattr(np, op)(data)
                     self.assertEqual(a.item(), b)
+
+    def test_arg_reduce_short_axis(self):
+        rng = np.random.default_rng(0)
+        data = rng.integers(-3, 4, size=(37, 16, 53)).astype(np.float32)
+        data[:, 2::5, ::3] = np.nan
+        for axis in (0, 1, 2):
+            a = np.ascontiguousarray(np.moveaxis(data, 1, axis))
+            x = mx.array(a)
+            for op in ("argmin", "argmax"):
+                with self.subTest(axis=axis, op=op):
+                    expected = getattr(np, op)(a, axis=axis)
+                    actual = getattr(mx, op)(x, axis=axis)
+                    np.testing.assert_array_equal(actual, expected)
 
     def test_edge_case(self):
         x = (mx.random.normal((100, 1, 100, 100)) * 128).astype(mx.int32)
@@ -216,6 +251,10 @@ class TestReduce(mlx_tests.MLXTestCase):
                 out = getattr(mx, op)(b, axis=-1)
                 mx.eval(out)
                 self.assertEqual(out.shape, (0,))
+
+        # An empty array with large dimensions
+        a = mx.zeros((1, 2**16, 2**16, 0))
+        self.assertEqual(mx.sum(a, axis=(1, 2, 3)).item(), 0)
 
     def test_sum_bool(self):
         x = np.random.uniform(0, 1, size=(10, 10, 10)) > 0.5
@@ -385,6 +424,11 @@ class TestReduce(mlx_tests.MLXTestCase):
         self.assertTrue(x.any().item())
         self.assertFalse(x.all().item())
 
+        # Reducing two axes that together hold 2**31 + 2**16 elements
+        if not (mx.cuda.is_available() and "CI" in os.environ):
+            self.assertEqual(x[None].max(axis=(1, 2)).item(), 250)
+            self.assertEqual(x.T[None].max(axis=(1, 2)).item(), 250)
+
     @unittest.skipIf(not mx.metal.is_available(), "requires Metal")
     def test_init_reduce_large_output(self):
         out = mx.all(mx.zeros((0, 4, 2**30), dtype=mx.bool_), axis=0)
@@ -405,6 +449,47 @@ class TestReduce(mlx_tests.MLXTestCase):
                         expected = op(x, axis=axis, keepdims=keepdims)
                         self.assertEqual(actual.shape, expected.shape)
                         self.assertTrue(mx.array_equal(actual, expected))
+
+    @unittest.skipIf(
+        mx.metal.is_available(),
+        "Metal accumulates half precision row reductions in half precision",
+    )
+    def test_half_precision_row_reduce(self):
+        # Sums and products of many values into few outputs, like the gradient
+        # of a per channel scale. A half precision accumulator loses precision
+        # on long reductions.
+        dtypes = [(mx.bfloat16, 5e-3)]
+        if mx.default_device() == mx.gpu:
+            # The CPU accumulates float16 in float16
+            dtypes.append((mx.float16, 2e-3))
+
+        # Small values so that the float16 sums do not overflow
+        for shape, axes in [
+            ((2, 1 << 22), (1,)),
+            ((1, 4096, 8, 1024), (0, 1, 3)),
+            ((2, 512, 4, 256), (0, 1, 3)),
+            ((64, 8, 4096), (0, 2)),
+            ((65, 3, 17), (0, 2)),
+            ((8, 300, 6), (0, 2)),
+        ]:
+            for dtype, rtol in dtypes:
+                with self.subTest(op="sum", shape=shape, axes=axes, dtype=dtype):
+                    x = (mx.random.normal(shape) * 0.01 + 0.005).astype(dtype)
+                    x_np = np.array(x.astype(mx.float32))
+                    expected = x_np.sum(axis=axes, dtype=np.float64)
+                    out = np.array(x.sum(axis=axes).astype(mx.float32))
+                    self.assertTrue(np.allclose(out, expected, rtol=rtol))
+
+        # 1 + 2**-7 times 1 - 2**-7 is 1 - 2**-14, which rounds to 1 in half
+        # precision. Each output is the product of 1 << 16 such pairs.
+        expected = (1 - 2**-14) ** (1 << 16)
+        for shape, axes in [((2, 1 << 17), (1,)), ((64, 4, 2048), (0, 2))]:
+            reps = (*shape[:-1], shape[-1] // 2)
+            for dtype, rtol in dtypes:
+                with self.subTest(op="prod", shape=shape, axes=axes, dtype=dtype):
+                    x = mx.tile(mx.array([1 + 2**-7, 1 - 2**-7], dtype), reps)
+                    out = np.array(x.prod(axis=axes).astype(mx.float32))
+                    self.assertTrue(np.allclose(out, expected, rtol=rtol))
 
 
 if __name__ == "__main__":

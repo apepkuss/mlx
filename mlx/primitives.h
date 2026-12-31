@@ -2,12 +2,11 @@
 
 #pragma once
 
-#include <unordered_set>
-
 #include "mlx/api.h"
 #include "mlx/array.h"
 #include "mlx/device.h"
 #include "mlx/io/load.h"
+#include "mlx/small_unordered_set.h"
 #include "mlx/stream.h"
 
 #define DEFINE_VMAP()                                                 \
@@ -152,12 +151,13 @@ class MLX_API UnaryPrimitive : public Primitive {
   UnaryPrimitive& operator=(UnaryPrimitive&& other) = delete;
 };
 
-enum class QuantizationMode { Affine, Mxfp4, Mxfp8, Nvfp4 };
+enum class QuantizationMode { Affine, Mxfp4, Mxfp8, Nvfp4, Fp8 };
 
 std::string quantization_mode_to_string(QuantizationMode mode);
 QuantizationMode string_to_quantization_mode(
     const std::string& mode,
     std::string_view error_tag = "");
+std::pair<int, int> quantization_params_from_mode(QuantizationMode mode);
 
 class Abs : public UnaryPrimitive {
  public:
@@ -431,6 +431,7 @@ class AsStrided : public UnaryPrimitive {
   void eval_cpu(const std::vector<array>& inputs, array& out) override;
   void eval_gpu(const std::vector<array>& inputs, array& out) override;
 
+  DEFINE_VMAP()
   DEFINE_GRADS()
   DEFINE_NAME(AsStrided)
   bool is_equivalent(const Primitive& other) const override;
@@ -553,6 +554,16 @@ class GatherMM : public UnaryPrimitive {
   bool right_sorted_;
 };
 
+class GroupedMM : public UnaryPrimitive {
+ public:
+  explicit GroupedMM(Stream stream) : UnaryPrimitive(stream) {}
+
+  void eval_cpu(const std::vector<array>& inputs, array& out) override;
+  void eval_gpu(const std::vector<array>& inputs, array& out) override;
+
+  DEFINE_NAME(GroupedMM)
+};
+
 class SegmentedMM : public UnaryPrimitive {
  public:
   explicit SegmentedMM(Stream stream) : UnaryPrimitive(stream) {}
@@ -642,7 +653,7 @@ class MLX_API Compiled : public Primitive {
       std::vector<array> inputs,
       std::vector<array> outputs,
       std::vector<array> tape,
-      std::unordered_set<uintptr_t> constant_ids);
+      SmallUnorderedSet<uintptr_t> constant_ids);
 
   void eval_cpu(const std::vector<array>& inputs, std::vector<array>& outputs)
       override;
@@ -663,7 +674,7 @@ class MLX_API Compiled : public Primitive {
   const std::vector<array> inputs_;
   const std::vector<array> outputs_;
   const std::vector<array> tape_;
-  const std::unordered_set<uintptr_t> constant_ids_;
+  const SmallUnorderedSet<uintptr_t> constant_ids_;
   const std::function<bool(size_t)> is_constant_;
 
   mutable std::string name_;
@@ -847,9 +858,11 @@ class CustomTransforms : public Primitive {
           const std::vector<int>&)> jvp,
       std::function<std::pair<std::vector<array>, std::vector<int>>(
           const std::vector<array>&,
-          const std::vector<int>&)> vmap)
+          const std::vector<int>&)> vmap,
+      bool synchronize_vjps = false)
       : Primitive(stream),
         num_outputs_(num_outputs),
+        synchronize_vjps_(synchronize_vjps),
         vjp_fun_(std::move(vjp)),
         jvp_fun_(std::move(jvp)),
         vmap_fun_(std::move(vmap)) {}
@@ -867,6 +880,7 @@ class CustomTransforms : public Primitive {
   void eval(const std::vector<array>& inputs, std::vector<array>& outputs);
 
   int num_outputs_;
+  bool synchronize_vjps_;
 
   std::function<std::vector<array>(
       const std::vector<array>&,
@@ -1270,6 +1284,20 @@ class Hadamard : public UnaryPrimitive {
   float scale_;
 };
 
+class Hypot : public UnaryPrimitive {
+ public:
+  explicit Hypot(Stream stream) : UnaryPrimitive(stream) {}
+
+  void eval_cpu(const std::vector<array>& inputs, array& out) override;
+  void eval_gpu(const std::vector<array>& inputs, array& out) override;
+
+  DEFINE_VMAP()
+  DEFINE_GRADS()
+  DEFINE_NAME(Hypot)
+  DEFINE_DEFAULT_IS_EQUIVALENT()
+  DEFINE_INPUT_OUTPUT_SHAPE()
+};
+
 class Imag : public UnaryPrimitive {
  public:
   explicit Imag(Stream stream) : UnaryPrimitive(stream) {}
@@ -1455,7 +1483,8 @@ class LogSumExp : public UnaryPrimitive {
 
 class Matmul : public UnaryPrimitive {
  public:
-  explicit Matmul(Stream stream) : UnaryPrimitive(stream) {}
+  explicit Matmul(Stream stream, bool allow_tf32 = true)
+      : UnaryPrimitive(stream), allow_tf32_(allow_tf32) {}
 
   void eval_cpu(const std::vector<array>& inputs, array& out) override;
   void eval_gpu(const std::vector<array>& inputs, array& out) override;
@@ -1463,8 +1492,14 @@ class Matmul : public UnaryPrimitive {
   DEFINE_GRADS()
   DEFINE_VMAP()
   DEFINE_NAME(Matmul)
-  DEFINE_DEFAULT_IS_EQUIVALENT()
+  bool is_equivalent(const Primitive& other) const override;
   std::vector<Shape> output_shapes(const std::vector<array>& inputs) override;
+  auto state() const {
+    return allow_tf32_;
+  }
+
+ private:
+  bool allow_tf32_;
 };
 
 class Maximum : public UnaryPrimitive {
@@ -1672,13 +1707,15 @@ class QQMatmul : public UnaryPrimitive {
  public:
   explicit QQMatmul(
       Stream stream,
-      int group_size,
-      int bits,
-      QuantizationMode mode)
+      QuantizationMode mode_x,
+      QuantizationMode mode_w,
+      bool has_global_scale_x = false,
+      bool has_global_scale_w = false)
       : UnaryPrimitive(stream),
-        group_size_(group_size),
-        bits_(bits),
-        mode_(mode) {}
+        mode_x_(mode_x),
+        mode_w_(mode_w),
+        has_global_scale_x_(has_global_scale_x),
+        has_global_scale_w_(has_global_scale_w) {}
 
   void eval_cpu(const std::vector<array>& inputs, array& out) override;
   void eval_gpu(const std::vector<array>& inputs, array& out) override;
@@ -1689,13 +1726,15 @@ class QQMatmul : public UnaryPrimitive {
   bool is_equivalent(const Primitive& other) const override;
   std::vector<Shape> output_shapes(const std::vector<array>& inputs) override;
   auto state() const {
-    return std::make_tuple(group_size_, bits_, mode_);
+    return std::make_tuple(
+        mode_x_, mode_w_, has_global_scale_x_, has_global_scale_w_);
   }
 
  private:
-  int group_size_;
-  int bits_;
-  QuantizationMode mode_;
+  QuantizationMode mode_x_;
+  QuantizationMode mode_w_;
+  bool has_global_scale_x_;
+  bool has_global_scale_w_;
 };
 
 class GatherQMM : public UnaryPrimitive {
@@ -1742,15 +1781,17 @@ class GatherQQMM : public UnaryPrimitive {
  public:
   explicit GatherQQMM(
       Stream stream,
-      int group_size,
-      int bits,
-      QuantizationMode mode,
+      QuantizationMode mode_x,
+      QuantizationMode mode_w,
+      bool has_global_scale_x = false,
+      bool has_global_scale_w = false,
       bool left_sorted = false,
       bool right_sorted = false)
       : UnaryPrimitive(stream),
-        group_size_(group_size),
-        bits_(bits),
-        mode_(mode),
+        mode_x_(mode_x),
+        mode_w_(mode_w),
+        has_global_scale_x_(has_global_scale_x),
+        has_global_scale_w_(has_global_scale_w),
         left_sorted_(left_sorted),
         right_sorted_(right_sorted) {}
 
@@ -1762,13 +1803,19 @@ class GatherQQMM : public UnaryPrimitive {
   std::vector<Shape> output_shapes(const std::vector<array>& inputs) override;
   auto state() const {
     return std::make_tuple(
-        group_size_, bits_, mode_, left_sorted_, right_sorted_);
+        mode_x_,
+        mode_w_,
+        has_global_scale_x_,
+        has_global_scale_w_,
+        left_sorted_,
+        right_sorted_);
   }
 
  private:
-  int group_size_;
-  int bits_;
-  QuantizationMode mode_;
+  QuantizationMode mode_x_;
+  QuantizationMode mode_w_;
+  bool has_global_scale_x_;
+  bool has_global_scale_w_;
   bool left_sorted_;
   bool right_sorted_;
 };
@@ -2054,6 +2101,20 @@ class Sign : public UnaryPrimitive {
   DEFINE_VMAP()
   DEFINE_GRADS()
   DEFINE_NAME(Sign)
+  DEFINE_DEFAULT_IS_EQUIVALENT()
+  DEFINE_INPUT_OUTPUT_SHAPE()
+};
+
+class SignBit : public UnaryPrimitive {
+ public:
+  explicit SignBit(Stream stream) : UnaryPrimitive(stream) {}
+
+  void eval_cpu(const std::vector<array>& inputs, array& out) override;
+  void eval_gpu(const std::vector<array>& inputs, array& out) override;
+
+  DEFINE_VMAP()
+  DEFINE_GRADS()
+  DEFINE_NAME(SignBit)
   DEFINE_DEFAULT_IS_EQUIVALENT()
   DEFINE_INPUT_OUTPUT_SHAPE()
 };
@@ -2440,7 +2501,7 @@ class Unflatten : public UnaryPrimitive {
   std::vector<Shape> output_shapes(const std::vector<array>& inputs) override;
   bool is_equivalent(const Primitive& other) const override;
 
-  static Shape output_shape(const array& input, int axis, const Shape& shape);
+  static Shape output_shape(const array& input, int axis, Shape shape);
   auto state() const {
     return std::make_pair(axis_, shape_);
   }
@@ -2623,6 +2684,12 @@ class LUF : public Primitive {
       override;
   void eval_gpu(const std::vector<array>& inputs, std::vector<array>& outputs)
       override;
+
+  std::vector<array> vjp(
+      const std::vector<array>& primals,
+      const std::vector<array>& cotangents,
+      const std::vector<int>& argnums,
+      const std::vector<array>& outputs) override;
 
   DEFINE_NAME(LUF)
 };
